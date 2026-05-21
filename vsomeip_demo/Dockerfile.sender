@@ -1,0 +1,89 @@
+# =============================================================================
+# Dockerfile.sender — builds vsomeip_sender for x86_64 (Ubuntu 22.04)
+# =============================================================================
+# Built and run on VM.  Multi-stage:
+#   Stage 1 (vsomeip-builder) : clone + compile vsomeip 3.4.10 from source
+#   Stage 2 (app-builder)     : compile vsomeip_sender against it
+#   Stage 3 (runtime)         : lean image with only .so + binary
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Stage 1: Build vsomeip from COVESA source (x86 native — fast)
+# ---------------------------------------------------------------------------
+FROM ubuntu:22.04 AS vsomeip-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        cmake \
+        g++ \
+        make \
+        libboost-all-dev \
+        git \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Pin to 3.4.10 so Docker layer cache is stable across runs
+RUN git clone --depth 1 --branch 3.4.10 \
+        https://github.com/COVESA/vsomeip.git /opt/vsomeip-src
+
+# -DENABLE_SIGNAL_HANDLING=1 : vsomeip catches SIGTERM itself (good in containers)
+RUN cmake \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DENABLE_SIGNAL_HANDLING=1 \
+        -DCMAKE_INSTALL_PREFIX=/opt/vsomeip-install \
+        -S /opt/vsomeip-src \
+        -B /opt/vsomeip-build \
+    && make -C /opt/vsomeip-build -j"$(nproc)" \
+    && make -C /opt/vsomeip-build install
+
+# ---------------------------------------------------------------------------
+# Stage 2: Build vsomeip_sender against the vsomeip we just built
+# ---------------------------------------------------------------------------
+FROM ubuntu:22.04 AS app-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        cmake g++ make libboost-all-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=vsomeip-builder /opt/vsomeip-install /opt/vsomeip-install
+
+WORKDIR /src
+COPY CMakeLists.txt .
+COPY sender/  sender/
+COPY receiver/ receiver/
+
+RUN cmake \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_PREFIX_PATH=/opt/vsomeip-install \
+        -S /src -B /build \
+    && make -C /build -j"$(nproc)" vsomeip_sender
+
+# ---------------------------------------------------------------------------
+# Stage 3: Lean runtime image
+# ---------------------------------------------------------------------------
+FROM ubuntu:22.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libboost-system1.74.0 \
+        libboost-thread1.74.0 \
+        libboost-log1.74.0 \
+        libboost-filesystem1.74.0 \
+        libboost-program-options1.74.0 \
+        sed \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=vsomeip-builder /opt/vsomeip-install/lib   /opt/vsomeip-install/lib
+COPY --from=app-builder     /build/vsomeip_sender      /usr/local/bin/vsomeip_sender
+COPY sender/vsomeip_sender.json.tmpl                   /etc/vsomeip/vsomeip_sender.json.tmpl
+COPY entrypoint_sender.sh                              /entrypoint_sender.sh
+RUN chmod +x /entrypoint_sender.sh
+
+ENV LD_LIBRARY_PATH=/opt/vsomeip-install/lib:$LD_LIBRARY_PATH
+ENV SENDER_IP="192.168.1.100"
+
+ENTRYPOINT ["/entrypoint_sender.sh"]

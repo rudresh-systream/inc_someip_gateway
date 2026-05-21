@@ -1,0 +1,204 @@
+# =============================================================================
+# Dockerfile.receiver — cross-compiled for aarch64 Jetson Nano on x86 VM
+# =============================================================================
+#
+# KEY DESIGN: all compilation runs NATIVELY on the x86 VM (full speed).
+# The arm64 cross-compiler (g++-aarch64-linux-gnu) produces aarch64 ELF
+# binaries without any QEMU emulation during compilation.
+#
+# Build command on VM:
+#   docker buildx build \
+#     --platform linux/arm64 \
+#     -f Dockerfile.receiver \
+#     -t systream-vsomeip-receiver:arm64 \
+#     --load \
+#     .
+#
+# After build, export for Jetson:
+#   docker save systream-vsomeip-receiver:arm64 | gzip > vsomeip_receiver_arm64.tar.gz
+#
+# On Jetson:
+#   docker load < vsomeip_receiver_arm64.tar.gz
+#   docker run --network host -e RECEIVER_IP=<jetson_ip> -e SENDER_IP=<vm_ip> \
+#              systream-vsomeip-receiver:arm64
+#
+# Multi-stage build:
+#   Stage 1 (crossbuilder) — FROM amd64 ubuntu:20.04, cross-compile vsomeip + receiver
+#   Stage 2 (runtime)      — FROM arm64 ubuntu:20.04, copy .so + binary, run on Jetson
+# =============================================================================
+
+# syntax=docker/dockerfile:1
+# This pragma enables BuildKit features used below (BUILDPLATFORM, TARGETPLATFORM)
+
+# ---------------------------------------------------------------------------
+# Stage 1: Cross-compile vsomeip + receiver (runs natively on x86 VM)
+# ---------------------------------------------------------------------------
+# $BUILDPLATFORM is injected by 'docker buildx build --platform linux/arm64':
+#   BUILDPLATFORM = linux/amd64  (the VM host — compilation runs here)
+#   TARGETPLATFORM = linux/arm64 (the Jetson — binaries run here)
+#
+# Using ubuntu:20.04 so Boost version (1.71) matches the arm64 runtime stage.
+FROM --platform=$BUILDPLATFORM ubuntu:20.04 AS crossbuilder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# ---------------------------------------------------------------------------
+# Add arm64 architecture to apt so we can install arm64 Boost headers + libs
+# The cross-compiler (g++-aarch64-linux-gnu) needs arm64 .so files to link against
+# ---------------------------------------------------------------------------
+# Mark existing sources as amd64-only (prevents apt confusion on multiarch)
+RUN dpkg --add-architecture arm64 \
+    && sed -i 's|^deb |deb [arch=amd64] |g' /etc/apt/sources.list \
+    && echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports focal main restricted universe"          >> /etc/apt/sources.list \
+    && echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports focal-updates main restricted universe" >> /etc/apt/sources.list
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        # Build tools (run on amd64 host)
+        cmake \
+        make \
+        git \
+        ca-certificates \
+        # 'file' command: used after build to verify the binary is aarch64 ELF
+        # (not installed by default in ubuntu:20.04 minimal image)
+        file \
+        # aarch64 cross-compiler + linker (produces arm64 ELF on amd64 host)
+        g++-aarch64-linux-gnu \
+        gcc-aarch64-linux-gnu \
+        binutils-aarch64-linux-gnu \
+        # Boost arm64: headers go to /usr/include (arch-independent),
+        # .so files go to /usr/lib/aarch64-linux-gnu/
+        libboost-all-dev:arm64 \
+    && rm -rf /var/lib/apt/lists/*
+
+# ---------------------------------------------------------------------------
+# CMake toolchain file for aarch64 cross-compilation
+# ---------------------------------------------------------------------------
+# Tells CMake to use the arm64 cross-compiler instead of the native compiler.
+# CMAKE_SYSROOT and FIND_ROOT_PATH redirect library searches to aarch64 paths.
+RUN cat > /tmp/toolchain-aarch64.cmake << 'TOOLCHAIN'
+set(CMAKE_SYSTEM_NAME      Linux)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+
+# Cross-compiler binaries installed by g++-aarch64-linux-gnu
+set(CMAKE_C_COMPILER   aarch64-linux-gnu-gcc)
+set(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++)
+set(CMAKE_AR           aarch64-linux-gnu-ar  CACHE FILEPATH "")
+set(CMAKE_STRIP        aarch64-linux-gnu-strip CACHE FILEPATH "")
+
+# Where to find arm64 headers and libraries
+# /usr/aarch64-linux-gnu : cross-compiler's sysroot (basic libc headers)
+# /usr/lib/aarch64-linux-gnu : arm64 .so files (Boost etc. installed above)
+# /usr/include            : Boost headers (architecture-independent)
+set(CMAKE_SYSROOT           "")
+set(CMAKE_FIND_ROOT_PATH
+    /usr/aarch64-linux-gnu
+    /usr/lib/aarch64-linux-gnu
+    /usr/include
+)
+
+# NEVER  : find host-tools (cmake, make) in the host prefix — don't cross those
+# ONLY   : find libraries in arm64 prefix only, not host prefix
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+TOOLCHAIN
+
+# ---------------------------------------------------------------------------
+# Clone vsomeip 3.4.10
+# ---------------------------------------------------------------------------
+RUN git clone --depth 1 --branch 3.4.10 \
+        https://github.com/COVESA/vsomeip.git /opt/vsomeip-src
+
+# ---------------------------------------------------------------------------
+# Cross-compile vsomeip for aarch64
+# ---------------------------------------------------------------------------
+# BOOST_LIBRARYDIR: arm64 Boost .so files installed at /usr/lib/aarch64-linux-gnu
+# BOOST_INCLUDEDIR: Boost headers at /usr/include (same for all architectures)
+# Boost_NO_SYSTEM_PATHS=OFF: allow CMake to find system Boost
+# ENABLE_SIGNAL_HANDLING=1: vsomeip handles SIGTERM (needed for 'docker stop')
+RUN cmake \
+        -DCMAKE_TOOLCHAIN_FILE=/tmp/toolchain-aarch64.cmake \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DENABLE_SIGNAL_HANDLING=1 \
+        -DCMAKE_INSTALL_PREFIX=/opt/vsomeip-arm64 \
+        -DBoost_NO_BOOST_CMAKE=TRUE \
+        -DBoost_NO_SYSTEM_PATHS=OFF \
+        -DBOOST_INCLUDEDIR=/usr/include \
+        -DBOOST_LIBRARYDIR=/usr/lib/aarch64-linux-gnu \
+        -S /opt/vsomeip-src \
+        -B /opt/vsomeip-arm64-build \
+    && make -C /opt/vsomeip-arm64-build -j"$(nproc)" \
+    && make -C /opt/vsomeip-arm64-build install
+
+# ---------------------------------------------------------------------------
+# Cross-compile vsomeip_receiver
+# ---------------------------------------------------------------------------
+WORKDIR /src
+COPY CMakeLists.txt .
+COPY sender/   sender/
+COPY receiver/ receiver/
+
+# CMAKE_PREFIX_PATH: CMakeLists.txt finds vsomeip here via find_library
+# BOOST_LIBRARYDIR: tells CMakeLists.txt's find_package(Boost) where arm64 libs are
+RUN cmake \
+        -DCMAKE_TOOLCHAIN_FILE=/tmp/toolchain-aarch64.cmake \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_PREFIX_PATH=/opt/vsomeip-arm64 \
+        -DBoost_NO_BOOST_CMAKE=TRUE \
+        -DBoost_NO_SYSTEM_PATHS=OFF \
+        -DBOOST_INCLUDEDIR=/usr/include \
+        -DBOOST_LIBRARYDIR=/usr/lib/aarch64-linux-gnu \
+        -S /src \
+        -B /build \
+    && make -C /build -j"$(nproc)" vsomeip_receiver
+
+# Confirm the binary is actually aarch64 ELF
+RUN file /build/vsomeip_receiver | grep -q "aarch64" \
+    && echo "[OK] vsomeip_receiver is aarch64 ELF" \
+    || (echo "[FAIL] Binary is NOT aarch64!" && exit 1)
+
+# ---------------------------------------------------------------------------
+# Stage 2: Lean arm64 runtime image (runs on Jetson Nano)
+# ---------------------------------------------------------------------------
+# This stage's FROM has no --platform override → Docker buildx applies
+# the --platform linux/arm64 specified on the build command line.
+# Ubuntu 20.04 arm64 has Boost 1.71 which matches the libs we linked against.
+FROM ubuntu:20.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Runtime Boost .so files — same major.minor version (1.71) as what was
+# compiled against in the crossbuilder stage
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libboost-system1.71.0 \
+        libboost-thread1.71.0 \
+        libboost-log1.71.0 \
+        libboost-filesystem1.71.0 \
+        libboost-program-options1.71.0 \
+        sed \
+    && rm -rf /var/lib/apt/lists/*
+
+# vsomeip shared library — cross-compiled for arm64 in stage 1
+# Includes libvsomeip3.so, libvsomeip3-cfg.so, libvsomeip3-sd.so etc.
+COPY --from=crossbuilder /opt/vsomeip-arm64/lib  /opt/vsomeip-arm64/lib
+
+# The aarch64 receiver binary
+COPY --from=crossbuilder /build/vsomeip_receiver /usr/local/bin/vsomeip_receiver
+
+# vsomeip JSON config template (placeholder __RECEIVER_IP__ filled by entrypoint)
+COPY receiver/vsomeip_receiver.json.tmpl /etc/vsomeip/vsomeip_receiver.json.tmpl
+
+# Entrypoint: substitutes RECEIVER_IP into config then exec's the binary
+COPY entrypoint_receiver.sh /entrypoint_receiver.sh
+RUN chmod +x /entrypoint_receiver.sh
+
+# Tell dynamic linker where vsomeip3 .so files live.
+# Set standalone (not appended) to avoid Docker warning about undefined variable
+# when LD_LIBRARY_PATH has no prior value in this image.
+ENV LD_LIBRARY_PATH=/opt/vsomeip-arm64/lib
+
+# Default IP — ALWAYS overridden by run_jetson.sh via -e RECEIVER_IP=...
+ENV RECEIVER_IP="192.168.1.200"
+
+ENTRYPOINT ["/entrypoint_receiver.sh"]
